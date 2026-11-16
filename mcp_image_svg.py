@@ -1,8 +1,8 @@
 """Render an SVG from stdin to PNG on stdout with a headless Chromium browser.
 
-The main server runs this script in a separate process so it can stop a slow render.
-The browser uses an isolated temporary profile and CDP screenshots, matching the
-rendering method used by the archived mcp-images repository.
+A single headless Chromium process is shared across renderer subprocesses. Each
+render borrows a tab from a pool, so multiple SVGs render in parallel while the
+browser and its tabs are reused. CDP screenshots match the archived repository.
 
 Usage: python mcp_image_svg.py MAX_DIMENSION TARGET_DIMENSION MAX_PIXELS CPU_SECONDS [DPI] [CROP_BOX_JSON] [EMOJI_FONT_PATH] [BROWSER_PATH]
 Exit status 3 means Chromium or the CDP client dependency is unavailable.
@@ -198,37 +198,161 @@ def browser_popen_options() -> dict:
     return options
 
 
-def render_with_cdp(port: int, width: int, height: int, data: bytes, timeout_seconds: float) -> bytes:
-    """Load an inline SVG document in a Chromium tab and capture it with Page.captureScreenshot."""
-    page_url = "data:text/html;charset=utf-8," + urllib.parse.quote_from_bytes(data)
-    version = _wait_for_json(f"http://127.0.0.1:{port}/json/version", timeout_seconds)
+def _registry_paths() -> tuple[str, str]:
+    """Return the shared browser registry and lock paths in the system temp directory."""
+    directory = os.path.join(tempfile.gettempdir(), "mcp-image-chromium")
+    os.makedirs(directory, exist_ok=True)
+    return os.path.join(directory, "registry.json"), os.path.join(directory, "registry.lock")
+
+
+class _RegistryLock:
+    """A short-lived cross-process lock protecting registry reads/writes and tab allocation."""
+
+    def __enter__(self):
+        _, lock_path = _registry_paths()
+        self._file = open(lock_path, "a+b")
+        self._file.seek(0, os.SEEK_END)
+        if self._file.tell() == 0:
+            self._file.write(b"0")
+            self._file.flush()
+        self._file.seek(0)
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+                    msvcrt.locking(self._file.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self._file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise RenderError("timed out waiting for the shared Chromium tab pool lock")
+                time.sleep(0.1)
+        return self
+
+    def __exit__(self, *_):
+        try:
+            self._file.seek(0)
+            if sys.platform == "win32":
+                import msvcrt
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._file.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        self._file.close()
+
+
+def _read_registry() -> dict:
+    path, _ = _registry_paths()
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_registry(registry: dict) -> None:
+    path, _ = _registry_paths()
+    temporary = path + f".tmp{os.getpid()}"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(registry, handle)
+    os.replace(temporary, path)
+
+
+def _endpoint_alive(port: int) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1) as response:
+            return response.status == 200
+    except Exception:
+        return False
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def ensure_shared_browser(browser_path: str | None) -> int:
+    """Return the debug port of a shared headless Chromium, starting it once if needed."""
+    executable = find_browser(browser_path)
+    profile_directory, _ = _registry_paths()
+    profile_directory = os.path.join(os.path.dirname(profile_directory), "profile")
+    with _RegistryLock():
+        registry = _read_registry()
+        port = int(registry.get("port", 0) or 0)
+        if port and _endpoint_alive(port):
+            return port
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        os.makedirs(profile_directory, exist_ok=True)
+        subprocess.Popen(browser_command(executable, port, profile_directory), **browser_popen_options())
+        _wait_for_json(f"http://127.0.0.1:{port}/json/version", 20)
+        registry["port"] = port
+        registry.setdefault("tabs", {})
+        _write_registry(registry)
+        return port
+
+
+def acquire_tab(port: int) -> tuple[str, str]:
+    """Borrow a free tab from the shared pool, or create one; each render owns its tab in parallel."""
+    version = _wait_for_json(f"http://127.0.0.1:{port}/json/version", 10)
     browser_websocket = version.get("webSocketDebuggerUrl", "")
     if not browser_websocket:
         raise RenderError("Chromium did not expose a browser WebSocket URL")
-
-    browser = CDPClient(browser_websocket)
-    try:
-        target_id = browser.send("Target.createTarget", {"url": "about:blank"})["targetId"]
-    finally:
-        browser.close()
+    with _RegistryLock():
+        registry = _read_registry()
+        tabs = registry.setdefault("tabs", {})
+        for tab_id, info in list(tabs.items()):
+            if info.get("busy") and not _pid_alive(int(info.get("pid", 0))):
+                tabs.pop(tab_id, None)
+        chosen = next((tab_id for tab_id, info in tabs.items() if not info.get("busy")), None)
+        if chosen is None:
+            browser = CDPClient(browser_websocket)
+            try:
+                chosen = browser.send("Target.createTarget", {"url": "about:blank"})["targetId"]
+            finally:
+                browser.close()
+        tabs[chosen] = {"busy": True, "pid": os.getpid()}
+        _write_registry(registry)
 
     page_target = None
-    deadline = time.monotonic() + timeout_seconds
+    deadline = time.monotonic() + 10
     while time.monotonic() < deadline and page_target is None:
-        try:
-            targets = _wait_for_json(f"http://127.0.0.1:{port}/json/list", 2)
-            page_target = next(
-                (target for target in targets if target.get("id") == target_id and target.get("type") == "page" and target.get("webSocketDebuggerUrl")),
-                None,
-            )
-        except RenderError:
-            pass
+        targets = _wait_for_json(f"http://127.0.0.1:{port}/json/list", 2)
+        page_target = next((t for t in targets if t.get("id") == chosen and t.get("webSocketDebuggerUrl")), None)
         if page_target is None:
             time.sleep(0.1)
     if page_target is None:
-        raise RenderError("could not find the Chromium rendering tab")
+        raise RenderError("could not find the allocated Chromium tab")
+    return chosen, page_target["webSocketDebuggerUrl"]
 
-    client = CDPClient(page_target["webSocketDebuggerUrl"])
+
+def release_tab(tab_id: str) -> None:
+    """Return a borrowed tab to the pool without closing it, so later renders reuse it."""
+    with _RegistryLock():
+        registry = _read_registry()
+        tabs = registry.setdefault("tabs", {})
+        if tab_id in tabs:
+            tabs[tab_id]["busy"] = False
+            tabs[tab_id]["pid"] = 0
+        _write_registry(registry)
+
+
+def render_with_cdp(port: int, width: int, height: int, data: bytes, timeout_seconds: float) -> bytes:
+    """Render into a pooled tab and capture it with Page.captureScreenshot; the tab stays open for reuse."""
+    page_url = "data:text/html;charset=utf-8," + urllib.parse.quote_from_bytes(data)
+    target_id, websocket_url = acquire_tab(port)
+    client = CDPClient(websocket_url)
     try:
         client.send("Page.enable")
         client.send("Runtime.enable")
@@ -268,12 +392,9 @@ def render_with_cdp(port: int, width: int, height: int, data: bytes, timeout_sec
         return base64.b64decode(screenshot["data"])
     finally:
         client.close()
+        # Keep the tab open and return it to the pool so later renders reuse it.
         try:
-            browser = CDPClient(browser_websocket)
-            try:
-                browser.send("Target.closeTarget", {"targetId": target_id}, 5)
-            finally:
-                browser.close()
+            release_tab(target_id)
         except Exception:
             pass
 
@@ -488,22 +609,8 @@ def render(
             _, _, full_width, full_height = normalized_crop
             normalized_crop = None
 
-    executable = find_browser(browser_path)
-    with tempfile.TemporaryDirectory(prefix="mcp-image-chromium-") as profile_directory:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        process = subprocess.Popen(browser_command(executable, port, profile_directory), **browser_popen_options())
-        try:
-            png = render_with_cdp(port, full_width, full_height, data, timeout_seconds)
-        finally:
-            if process.poll() is None:
-                process.kill()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+    port = ensure_shared_browser(browser_path)
+    png = render_with_cdp(port, full_width, full_height, data, timeout_seconds)
 
     if normalized_crop:
         x, y, crop_width, crop_height = normalized_crop
