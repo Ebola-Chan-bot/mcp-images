@@ -161,6 +161,10 @@ def find_browser(browser_path: str | None = None) -> str:
 
 def browser_command(browser_path: str, port: int, profile_directory: str) -> list[str]:
     """Build a headless Chromium command equivalent to the archived renderer."""
+    disabled_features = ["Translate"]
+    if sys.platform == "win32":
+        # Edge 157 默认启用 RendererAppContainer，把 renderer 放进 LowBox token 的 AppContainer 沙箱档。在非交互登录会话（如 OpenSSH/计划任务的网络登录，Session 0）中，Edge 会卡在该档 renderer 的启动准备阶段：既不调用 CreateProcess 也不报任何错误，导致第一个需要 renderer 的 CDP 调用（Page.enable）无限挂起直至超时，而 gpu/utility 等其他子进程均正常启动。禁用后 renderer 回退到经典的 restricted-token+lockdown 沙箱（Chromium 上游默认档），沙箱仍然开启，仅取消 AppContainer 这一档。Chrome/Chromium 会静默忽略未知 feature 名，因此对其他浏览器无副作用。
+        disabled_features.append("RendererAppContainer")
     command = [
         browser_path,
         "--headless",
@@ -171,7 +175,7 @@ def browser_command(browser_path: str, port: int, profile_directory: str) -> lis
         "--disable-component-update",
         "--disable-default-apps",
         "--disable-extensions",
-        "--disable-features=Translate",
+        f"--disable-features={','.join(disabled_features)}",
         "--disable-sync",
         "--metrics-recording-only",
         "--mute-audio",
@@ -281,24 +285,58 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _shutdown_browser(port: int) -> None:
+    """尽力通过 CDP 优雅关闭过期的共享浏览器（失败时静默忽略）。"""
+    try:
+        version = _wait_for_json(f"http://127.0.0.1:{port}/json/version", 3)
+        browser_url = version.get("webSocketDebuggerUrl", "")
+        if not browser_url:
+            return
+        browser = CDPClient(browser_url)
+        try:
+            browser.send("Browser.close", timeout_seconds=5)
+        except Exception:
+            pass
+        finally:
+            browser.close()
+    except Exception:
+        pass
+
+
+def _command_signature(executable: str) -> str:
+    """浏览器启动命令的稳定指纹（与临时端口无关）。
+
+    用于检测启动参数是否发生变化（例如新增了 --disable-features 项），
+    从而在配置变更时重建共享浏览器池，而不是复用旧的实例。
+    """
+    import hashlib
+
+    sample = browser_command(executable, 0, "")
+    argv = [token for token in sample if not token.startswith("--remote-debugging-port=")]
+    return hashlib.sha256("\x00".join(argv).encode("utf-8")).hexdigest()[:16]
+
+
 def ensure_shared_browser(browser_path: str | None) -> int:
     """Return the debug port of a shared headless Chromium, starting it once if needed."""
     executable = find_browser(browser_path)
     profile_directory, _ = _registry_paths()
     profile_directory = os.path.join(os.path.dirname(profile_directory), "profile")
+    signature = _command_signature(executable)
     with _RegistryLock():
         registry = _read_registry()
         port = int(registry.get("port", 0) or 0)
-        if port and _endpoint_alive(port):
+        if port and registry.get("signature") == signature and _endpoint_alive(port):
             return port
+        # 启动命令已变化（或旧池不存在）：关闭并丢弃过期的旧池。
+        if port:
+            _shutdown_browser(port)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         os.makedirs(profile_directory, exist_ok=True)
         subprocess.Popen(browser_command(executable, port, profile_directory), **browser_popen_options())
         _wait_for_json(f"http://127.0.0.1:{port}/json/version", 20)
-        registry["port"] = port
-        registry.setdefault("tabs", {})
+        registry = {"port": port, "signature": signature, "tabs": {}}
         _write_registry(registry)
         return port
 
