@@ -28,7 +28,7 @@ _pymupdf_ready = False
 _fitz = None
 
 
-def _select_compatible_wheel(files: list[dict]) -> dict | None:
+def _select_compatible_wheel(files: list[dict], exact_version: str | None = None) -> dict | None:
     """Select a wheel compatible with this interpreter and platform; never fall back to an incompatible wheel."""
     from packaging.tags import sys_tags
     from packaging.utils import parse_wheel_filename
@@ -42,7 +42,10 @@ def _select_compatible_wheel(files: list[dict]) -> dict | None:
             continue
         try:
             _, version, _, wheel_tags = parse_wheel_filename(filename)
-            if not Version("1.24") <= version < Version("1.27"):
+            if exact_version is not None:
+                if version != Version(exact_version):
+                    continue
+            elif not Version("1.24") <= version < Version("1.27"):
                 continue
         except Exception:
             continue
@@ -59,7 +62,13 @@ def _select_compatible_wheel(files: list[dict]) -> dict | None:
     return min(candidates, key=lambda item: item[0])[1] if candidates else None
 
 
-def _query_source_wheel_info(source_name: str, root_url: str, timeout_seconds: float = 8) -> dict | None:
+def _query_source_wheel_info(
+    source_name: str,
+    root_url: str,
+    package: str = "pymupdf",
+    exact_version: str | None = None,
+    timeout_seconds: float = 8,
+) -> dict | None:
     """Query one source for wheel metadata, using the JSON API first and the simple index as a fallback."""
     import json
     import re
@@ -72,10 +81,11 @@ def _query_source_wheel_info(source_name: str, root_url: str, timeout_seconds: f
     from packaging.version import Version
 
     headers = {"User-Agent": "pip/24.0"}
+    json_url = f"{root_url}/pypi/{package}/{exact_version}/json" if exact_version else f"{root_url}/pypi/{package}/json"
     try:
-        with urlopen(Request(f"{root_url}/pypi/pymupdf/json", headers=headers), timeout=timeout_seconds) as response:
+        with urlopen(Request(json_url, headers=headers), timeout=timeout_seconds) as response:
             data = json.loads(response.read().decode())
-        selected = _select_compatible_wheel(data.get("urls", []))
+        selected = _select_compatible_wheel(data.get("urls", []), exact_version)
         if selected:
             selected["source"] = source_name
             return selected
@@ -83,7 +93,7 @@ def _query_source_wheel_info(source_name: str, root_url: str, timeout_seconds: f
         pass
 
     try:
-        simple_url = f"{root_url}/simple/pymupdf/"
+        simple_url = f"{root_url}/simple/{package}/"
         with urlopen(Request(simple_url, headers=headers), timeout=timeout_seconds) as response:
             page = response.read().decode("utf-8", errors="replace")
         compatible_tags = set(sys_tags())
@@ -96,7 +106,10 @@ def _query_source_wheel_info(source_name: str, root_url: str, timeout_seconds: f
                 continue
             try:
                 _, version, _, wheel_tags = parse_wheel_filename(filename)
-                if not Version("1.24") <= version < Version("1.27"):
+                if exact_version is not None:
+                    if version != Version(exact_version):
+                        continue
+                elif not Version("1.24") <= version < Version("1.27"):
                     continue
             except Exception:
                 continue
@@ -115,15 +128,57 @@ def _query_source_wheel_info(source_name: str, root_url: str, timeout_seconds: f
     return None
 
 
+def _download_and_verify_wheel(info: dict, target_path: str) -> int:
+    """Download one wheel to disk and verify its size and SHA-256 against the source metadata."""
+    try:
+        import httpx
+    except ImportError:
+        httpx = None
+    if httpx is not None:
+        with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(None, connect=20)) as client:
+            with client.stream("GET", info["url"]) as response:
+                response.raise_for_status()
+                with open(target_path, "wb") as file:
+                    for chunk in response.iter_bytes(chunk_size=262144):
+                        file.write(chunk)
+    else:
+        from urllib.request import Request, urlopen
+        with urlopen(Request(info["url"], headers={"User-Agent": "pip/24.0"}), timeout=30) as response:
+            with open(target_path, "wb") as file:
+                while chunk := response.read(262144):
+                    file.write(chunk)
+
+    size = os.path.getsize(target_path)
+    if info.get("size") and size != info["size"]:
+        raise RuntimeError(f"wheel size mismatch: expected {info['size']}, got {size}")
+    if info.get("sha256"):
+        digest = hashlib.sha256()
+        with open(target_path, "rb") as file:
+            while chunk := file.read(1024 * 1024):
+                digest.update(chunk)
+        if digest.hexdigest().lower() != info["sha256"].lower():
+            raise RuntimeError("wheel SHA-256 verification failed")
+    return size
+
+
+def _find_pymupdfb_requirement(wheel_path: str) -> str | None:
+    """Return the pinned PyMuPDFb version from the wheel METADATA, or None when the wheel bundles MuPDF itself."""
+    import re
+    import zipfile
+
+    with zipfile.ZipFile(wheel_path) as archive:
+        for name in archive.namelist():
+            if name.endswith(".dist-info/METADATA"):
+                metadata = archive.read(name).decode("utf-8", errors="replace")
+                match = re.search(r"^Requires-Dist:\s*pymupdfb\s*==\s*([0-9.]+)", metadata, re.IGNORECASE | re.MULTILINE)
+                return match.group(1) if match else None
+    return None
+
+
 def _source_download_process_main(source_name: str, root_url: str, subdirectory: str, directory: str, result_queue) -> None:
     """Query metadata and download in a dedicated process so slow sources can be terminated on every platform."""
-    target_path = None
+    downloaded_paths: list[str] = []
     try:
-        try:
-            import httpx
-        except ImportError:
-            httpx = None
-
         info = _query_source_wheel_info(source_name, root_url)
         if not info:
             result_queue.put({"source": source_name, "complete": False, "stage": "metadata"})
@@ -132,37 +187,36 @@ def _source_download_process_main(source_name: str, root_url: str, subdirectory:
         source_directory = os.path.join(directory, subdirectory)
         os.makedirs(source_directory, exist_ok=True)
         target_path = os.path.join(source_directory, info["filename"])
-        if httpx is not None:
-            with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(None, connect=20)) as client:
-                with client.stream("GET", info["url"]) as response:
-                    response.raise_for_status()
-                    with open(target_path, "wb") as file:
-                        for chunk in response.iter_bytes(chunk_size=262144):
-                            file.write(chunk)
-        else:
-            from urllib.request import Request, urlopen
-            with urlopen(Request(info["url"], headers={"User-Agent": "pip/24.0"}), timeout=30) as response:
-                with open(target_path, "wb") as file:
-                    while chunk := response.read(262144):
-                        file.write(chunk)
+        downloaded_paths.append(target_path)
+        size = _download_and_verify_wheel(info, target_path)
 
-        size = os.path.getsize(target_path)
-        if info.get("size") and size != info["size"]:
-            raise RuntimeError(f"wheel size mismatch: expected {info['size']}, got {size}")
-        if info.get("sha256"):
-            digest = hashlib.sha256()
-            with open(target_path, "rb") as file:
-                while chunk := file.read(1024 * 1024):
-                    digest.update(chunk)
-            if digest.hexdigest().lower() != info["sha256"].lower():
-                raise RuntimeError("wheel SHA-256 verification failed")
-        result_queue.put({"source": source_name, "path": target_path, "size": size, "complete": True})
+        # PyMuPDF 1.24.x splits the MuPDF shared library (mupdfcpp64.dll) into the
+        # PyMuPDFb package pinned to the exact same version; it must come from the same source.
+        dependency_path = None
+        dependency_version = _find_pymupdfb_requirement(target_path)
+        if dependency_version:
+            dependency_info = _query_source_wheel_info(source_name, root_url, package="pymupdfb", exact_version=dependency_version)
+            if not dependency_info:
+                result_queue.put({"source": source_name, "complete": False, "stage": "dependency-metadata"})
+                return
+            dependency_path = os.path.join(source_directory, dependency_info["filename"])
+            downloaded_paths.append(dependency_path)
+            size += _download_and_verify_wheel(dependency_info, dependency_path)
+
+        result_queue.put({
+            "source": source_name,
+            "path": target_path,
+            "dependency_path": dependency_path,
+            "size": size,
+            "complete": True,
+        })
     except Exception:
-        try:
-            if target_path and os.path.isfile(target_path):
-                os.remove(target_path)
-        except OSError:
-            pass
+        for path in downloaded_paths:
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+            except OSError:
+                pass
         try:
             result_queue.put({"source": source_name, "complete": False})
         except Exception:
@@ -204,7 +258,12 @@ def _race_download_wheel(directory: str, sources: list[tuple[str, str]] | None =
                     break
                 continue
             if message.get("complete"):
-                winner = {"source": message["source"], "path": message["path"], "size": message["size"]}
+                winner = {
+                    "source": message["source"],
+                    "path": message["path"],
+                    "dependency_path": message["dependency_path"],
+                    "size": message["size"],
+                }
                 logger.info("Source %s finished downloading; terminating the other racers", message["source"])
                 break
             failures += 1
@@ -332,7 +391,7 @@ def _install_local_wheel(wheel_path: str) -> bool:
     import zipfile
 
     target_directory = _select_pymupdf_install_dir()
-    logger.info("Installing PyMuPDF into %s", target_directory)
+    logger.info("Installing %s into %s", os.path.basename(wheel_path), target_directory)
     try:
         with zipfile.ZipFile(wheel_path) as archive:
             for member in archive.infolist():
@@ -376,8 +435,10 @@ def ensure_pymupdf():
                 winner = _race_download_wheel(download_directory)
                 installed = False
                 if winner:
-                    logger.info("Using wheel from %s (%s)", winner["source"], _format_size(winner["size"]))
+                    logger.info("Using wheels from %s (%s)", winner["source"], _format_size(winner["size"]))
                     installed = _install_local_wheel(winner["path"])
+                    if installed and winner["dependency_path"]:
+                        installed = _install_local_wheel(winner["dependency_path"])
             if not installed:
                 raise RuntimeError("Every source failed to download or install PyMuPDF; you can also run `pip install pymupdf` manually and retry")
             try:
