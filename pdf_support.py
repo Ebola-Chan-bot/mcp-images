@@ -469,14 +469,37 @@ def get_pdf_page_count(pdf_path: str, max_file_bytes: int = 50 * 1024 * 1024) ->
         return int(document.page_count)
 
 
+def _normalize_crop_box(crop_box: list[int] | None, image_width: int, image_height: int) -> tuple[int, int, int, int] | None:
+    """Validate a crop box in [x, y, width, height] form and clamp it to the rendered page bounds."""
+    if crop_box is None:
+        return None
+    if len(crop_box) != 4:
+        raise ValueError(f"crop_box must contain four integers [x, y, width, height], got {crop_box}")
+    try:
+        x, y, width, height = (int(value) for value in crop_box)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"crop_box must contain four integers, got {crop_box}") from error
+    if width <= 0 or height <= 0:
+        raise ValueError(f"crop_box width and height must be positive, got width={width}, height={height}")
+    if x >= image_width or y >= image_height:
+        raise ValueError(f"crop_box origin ({x}, {y}) is outside the {image_width}x{image_height} page rendering")
+    x, y = max(0, x), max(0, y)
+    return x, y, min(width, image_width - x), min(height, image_height - y)
+
+
 def render_pdf_page(
     pdf_path: str,
     page_number: int,
     dpi: int = 150,
     max_pixels: int = 40_000_000,
     max_file_bytes: int = 50 * 1024 * 1024,
+    crop_box: list[int] | None = None,
 ) -> bytes:
-    """Render one PDF page to PNG and validate its output dimensions before allocating pixels."""
+    """Render one PDF page to PNG and validate its output dimensions before allocating pixels.
+
+    crop_box is in pixel coordinates of the full page rendered at the chosen dpi;
+    out-of-bounds areas are clamped, and only the cropped region is rendered.
+    """
     path = _validate_pdf_path(pdf_path, max_file_bytes)
     fitz = ensure_pymupdf()
     dpi = max(50, min(int(dpi), 1200))
@@ -486,6 +509,20 @@ def render_pdf_page(
         page = document[page_number - 1]
         width = math.ceil(page.rect.width * dpi / 72)
         height = math.ceil(page.rect.height * dpi / 72)
-        if width * height > max_pixels:
-            raise ValueError(f"Page {page_number} is {width}x{height} at {dpi} DPI, exceeding the {max_pixels / 1_000_000:g}-megapixel limit")
-        return page.get_pixmap(dpi=dpi, alpha=False).tobytes("png")
+        clip = None
+        region_width, region_height = width, height
+        if crop_box is not None:
+            x, y, region_width, region_height = _normalize_crop_box(crop_box, width, height)
+            points_per_pixel = 72 / dpi
+            clip = fitz.Rect(
+                x * points_per_pixel,
+                y * points_per_pixel,
+                (x + region_width) * points_per_pixel,
+                (y + region_height) * points_per_pixel,
+            )
+        if region_width * region_height > max_pixels:
+            raise ValueError(
+                f"Page {page_number} rendering is {region_width}x{region_height} at {dpi} DPI, "
+                f"exceeding the {max_pixels / 1_000_000:g}-megapixel limit"
+            )
+        return page.get_pixmap(dpi=dpi, alpha=False, clip=clip).tobytes("png")

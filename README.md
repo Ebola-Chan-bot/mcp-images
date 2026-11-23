@@ -28,7 +28,7 @@ Your contributions go a long way in fueling our passion for creating intelligent
 - Downscales to 1568px on the longer edge; all images in one call share a ~700 KB budget (about 930 KB once base64-encoded), under the ~1 MB tool-result limit Claude Desktop is reported to enforce
 - Always preserves alpha channels: oversized transparent PNGs are scaled down instead of being flattened onto white or converted to JPEG; EXIF rotation and cropping in full-display coordinates are also supported
 - Optional SVG support: a headless Chromium browser renders small icons large enough to read, with custom DPI and vector cropping; SVGs cannot pull in other local files or URLs
-- PDF rendering: query only the page count or render pages in a specified order; PyMuPDF is installed on first use through a multi-source download race
+- PDF rendering: query only the page count or render pages in a specified order, with optional per-page cropping at render time; PyMuPDF is installed on first use through a multi-source download race
 - Processes up to 20 sources per call in parallel; a failed source returns a message saying why, in its position in the list
 
 ## Prerequisites
@@ -132,6 +132,7 @@ Limits per call: 20 sources, 50 MB per file or download, 30 seconds per download
 - `pdf_path` (required): local PDF path or `file://` URI.
 - `pages` (optional): one-based page numbers; when omitted, only the total page count is returned and no pages are rendered.
 - `dpi` (optional): rendering resolution, defaulting to 150 and clamped to 50-1200.
+- `crop_box` (optional): `[x, y, width, height]` in pixel coordinates of the full page rendered at the chosen `dpi`; out-of-bounds areas are clamped, and only the cropped region is rendered.
 - Results preserve the requested page order, a failure on one page does not affect the others, and each batch is limited to 20 pages sharing the image-size budget.
 - PyMuPDF is installed on first use when missing; it can also be installed in advance with the project's `pdf` extra.
 

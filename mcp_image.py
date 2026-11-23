@@ -547,17 +547,29 @@ async def pdf_to_images(
     pdf_path: str,
     pages: list[int] | None = None,
     dpi: int | None = None,
+    crop_box: list[int] | None = None,
 ) -> list[Image | str] | str:
     """Render selected pages of a local PDF to images, or return only its page count when pages is omitted.
 
     pdf_path: Local PDF path or file:// URI.
     pages: One-based page numbers in any order; results preserve the requested order. Omit to return only the page count.
     dpi: Optional rendering resolution, clamped to 50-1200 and defaulting to 150.
+    crop_box: Optional [x, y, width, height] in pixel coordinates of the full page as rendered at the chosen dpi,
+        applied per page before compression; out-of-bounds areas are clamped and only the cropped region is rendered.
     On first use without PyMuPDF, a compatible wheel is downloaded and installed through a multi-source race.
     """
     actual_dpi = 150 if dpi is None else max(50, min(int(dpi), 1200))
     if pages is not None and len(pages) > MAX_SOURCES:
         raise ToolError(f"At most {MAX_SOURCES} pages can be converted per call; split the request into batches")
+    if crop_box is not None:
+        if len(crop_box) != 4:
+            raise ToolError(f"crop_box must contain four integers [x, y, width, height], got {crop_box}")
+        try:
+            _, _, crop_width, crop_height = (int(value) for value in crop_box)
+        except (TypeError, ValueError) as error:
+            raise ToolError(f"crop_box must contain four integers [x, y, width, height], got {crop_box}") from error
+        if crop_width <= 0 or crop_height <= 0:
+            raise ToolError(f"crop_box width and height must be positive, got width={crop_width}, height={crop_height}")
     if pages == []:
         return []
     if not pdf_path:
@@ -593,6 +605,7 @@ async def pdf_to_images(
                 actual_dpi,
                 MAX_DECODE_PIXELS,
                 MAX_SOURCE_BYTES,
+                crop_box,
             )
             return await loop.run_in_executor(
                 PROCESSING_POOL,
