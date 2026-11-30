@@ -79,7 +79,7 @@ SVG_PROLOG = re.compile(rb"\s*(?:<\?.*?\?>|<!--.*?-->|<!DOCTYPE[^>\[]*(?:\[.*?\]
 SVG_ROOT = re.compile(rb"\s*<(?:[\w.-]+:)?svg[\s/>]", re.IGNORECASE)
 SVG_RENDERER = Path(__file__).with_name("mcp_image_svg.py")
 SVG_RENDER_TIMEOUT = 10.0
-MAX_SVG_BYTES = 10_000_000
+MAX_SVG_BYTES = 50_000_000
 SVG_NOT_INSTALLED = "SVG support requires the `mcp-image[svg]` extra and an Edge, Chrome, or Chromium browser"
 NO_CONSOLE_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 

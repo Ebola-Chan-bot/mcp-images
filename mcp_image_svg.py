@@ -306,14 +306,41 @@ def _shutdown_browser(port: int) -> None:
 def _command_signature(executable: str) -> str:
     """浏览器启动命令的稳定指纹（与临时端口无关）。
 
-    用于检测启动参数是否发生变化（例如新增了 --disable-features 项），
-    从而在配置变更时重建共享浏览器池，而不是复用旧的实例。
+    用于检测启动参数是否发生变化（例如新增了 --disable-features 项），从而在配置变更时重建共享浏览器池，而不是复用旧的实例。
     """
     import hashlib
 
     sample = browser_command(executable, 0, "")
     argv = [token for token in sample if not token.startswith("--remote-debugging-port=")]
     return hashlib.sha256("\x00".join(argv).encode("utf-8")).hexdigest()[:16]
+
+
+def _scan_live_debug_ports() -> list[int]:
+    """Enumerate debug ports of leftover shared browser instances on this machine.
+
+    Edge's single-instance model can hand a fresh launch off to an existing process, so the freshly chosen port never listens. When that happens the original instances are still alive and reusable.
+    """
+    ports: set[int] = set()
+    try:
+        if sys.platform == "win32":
+            command = (
+                "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' OR Name='chrome.exe' OR Name='chromium.exe'\" "
+                "| Select-Object CommandLine | ConvertTo-Json -Depth 2"
+            )
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command", command],
+                text=True,
+                timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            out = subprocess.check_output(["ps", "-eo", "args"], text=True, timeout=10)
+        for match in re.finditer(r"remote-debugging-port=(\d+)", out):
+            ports.add(int(match.group(1)))
+    except Exception:
+        return []
+    live = [port for port in sorted(ports) if _endpoint_alive(port)]
+    return live
 
 
 def ensure_shared_browser(browser_path: str | None) -> int:
@@ -335,7 +362,16 @@ def ensure_shared_browser(browser_path: str | None) -> int:
             port = sock.getsockname()[1]
         os.makedirs(profile_directory, exist_ok=True)
         subprocess.Popen(browser_command(executable, port, profile_directory), **browser_popen_options())
-        _wait_for_json(f"http://127.0.0.1:{port}/json/version", 20)
+        try:
+            _wait_for_json(f"http://127.0.0.1:{port}/json/version", 20)
+        except RenderError:
+            # Edge may delegate the launch to an existing instance, so the new port never listens. Reuse a leftover shared instance with a matching launch signature instead of failing.
+            for candidate in _scan_live_debug_ports():
+                if candidate != port:
+                    registry = {"port": candidate, "signature": signature, "tabs": registry.get("tabs", {})}
+                    _write_registry(registry)
+                    return candidate
+            raise
         registry = {"port": port, "signature": signature, "tabs": {}}
         _write_registry(registry)
         return port
@@ -387,16 +423,54 @@ def release_tab(tab_id: str) -> None:
 
 
 def render_with_cdp(port: int, width: int, height: int, data: bytes, timeout_seconds: float) -> bytes:
-    """Render into a pooled tab and capture it with Page.captureScreenshot; the tab stays open for reuse."""
-    page_url = "data:text/html;charset=utf-8," + urllib.parse.quote_from_bytes(data)
+    """Render into a pooled tab and capture it with Page.captureScreenshot; the tab stays open for reuse.
+
+    Content is injected with Page.setDocumentContent rather than navigating to a data: URL.
+    Chromium aborts navigation to very large data: URLs (net::ERR_ABORTED), which silently leaves a reused tab showing the previous render's document; setDocumentContent has no such size limit and always replaces the current DOM.
+    """
+    import uuid
+
+    # Tag the document with a unique render id so the readiness poll can confirm it is reading the
+    # freshly injected document, never a stale one left in a pooled tab.
+    render_id = uuid.uuid4().hex
+    shell = (
+        '<!DOCTYPE html><html data-render-id="' + render_id + '"><head><meta charset="utf-8"></head>'
+        '<body style="margin:0;background:transparent">'
+    ).encode("utf-8") + data + b"</body></html>"
     target_id, websocket_url = acquire_tab(port)
     client = CDPClient(websocket_url)
     try:
         client.send("Page.enable")
         client.send("Runtime.enable")
         client.send("Emulation.setDefaultBackgroundColorOverride", {"color": {"r": 0, "g": 0, "b": 0, "a": 0}})
-        client.send("Page.navigate", {"url": page_url})
-        client.wait_for_event("Page.loadEventFired")
+        frame_id = client.send("Page.getFrameTree", timeout_seconds=timeout_seconds)["frameTree"]["frame"]["id"]
+        client.send(
+            "Page.setDocumentContent",
+            {"frameId": frame_id, "html": shell.decode("utf-8")},
+            timeout_seconds,
+        )
+        # setDocumentContent replaces the DOM synchronously, but layout and SVG resources may still be settling. Poll until the injected document (matching render id) is complete with an SVG root.
+        deadline = time.monotonic() + timeout_seconds
+        poll_expression = (
+            "document.documentElement.getAttribute('data-render-id') === '" + render_id + "'"
+            " && document.readyState === 'complete' && !!document.querySelector('svg')"
+        )
+        while True:
+            try:
+                state = client.send(
+                    "Runtime.evaluate",
+                    {"expression": poll_expression, "returnByValue": True},
+                    min(10, max(1, deadline - time.monotonic())),
+                )
+                ready = bool(state.get("result", {}).get("value"))
+            except RenderError:
+                # The execution context may briefly be unavailable while the document is replaced.
+                ready = False
+            if ready:
+                break
+            if time.monotonic() >= deadline:
+                raise RenderError("timed out waiting for the SVG document to finish loading")
+            time.sleep(0.2)
         client.send("Emulation.setDeviceMetricsOverride", {
             "width": width,
             "height": height,
@@ -598,9 +672,16 @@ def _svg_dimensions(data: bytes, dpi: float) -> tuple[float, float]:
 
 def _validate_embedded_images(data: bytes, max_pixels: int) -> None:
     """Reject embedded raster bombs before Chromium decodes them."""
-    for match in re.finditer(rb"data:(image/(?:png|jpeg|gif|webp|bmp));base64,([A-Za-z0-9+/=\s]+)", data, re.IGNORECASE):
+    import html
+
+    for match in re.finditer(
+        rb"data:(image/(?:png|jpeg|gif|webp|bmp));base64,((?:[A-Za-z0-9+/=\s]|&#(?:x[0-9A-Fa-f]+|\d+);|&[A-Za-z]+;)+)",
+        data,
+        re.IGNORECASE,
+    ):
+        # Exporters such as MATLAB interleave XML character entities (e.g. &#10;) inside base64 data.
         try:
-            content = base64.b64decode(match.group(2))
+            content = base64.b64decode(html.unescape(match.group(2).decode("ascii")))
             with Image.open(BytesIO(content), formats=EMBEDDED_FORMATS):
                 pass
         except Image.DecompressionBombError:
