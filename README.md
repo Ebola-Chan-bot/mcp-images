@@ -26,17 +26,18 @@ Your contributions go a long way in fueling our passion for creating intelligent
 - Detects the real format from the file contents, so wrong extensions and `application/octet-stream` responses (e.g. Telegram's file API) still work
 - Reads JPEG, PNG, GIF, WebP, BMP, TIFF, ICO, PPM, TGA and AVIF; returns JPEG, PNG, GIF and WebP as-is when they are small enough and converts the rest to PNG or JPEG. Other formats are refused (EPS, for instance, would run Ghostscript)
 - Downscales to 1568px on the longer edge; all images in one call share a ~700 KB budget (about 930 KB once base64-encoded), under the ~1 MB tool-result limit Claude Desktop is reported to enforce
-- Keeps transparency (PNG) when possible, applies EXIF rotation, and converts palette, 1-bit and 16-bit images without losing their tones
-- Optional SVG support: small icons are rendered large enough to read, and an SVG cannot pull in other local files or URLs
+- Always preserves alpha channels: oversized transparent PNGs are scaled down instead of being flattened onto white or converted to JPEG; EXIF rotation and cropping in full-display coordinates are also supported
+- Optional SVG support: a headless Chromium browser renders small icons large enough to read, with custom DPI and vector cropping; SVGs cannot pull in other local files or URLs
+- PDF rendering: query only the page count or render pages in a specified order, with optional per-page cropping at render time; PyMuPDF is installed on first use through a multi-source download race
 - Processes up to 20 sources per call in parallel; a failed source returns a message saying why, in its position in the list
 
 ## Prerequisites
 - Python 3.11+
 - [uv](https://docs.astral.sh/uv/) (recommended)
-- For SVG support only: the native Cairo library
-  - Debian/Ubuntu: `sudo apt install libcairo2`
-  - macOS: `brew install cairo` (on Apple Silicon, also set `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib` for the server)
-  - Windows: install the [GTK3 runtime](https://github.com/tschoonj/GTK-for-Windows-Runtime-Environment-Installer). Its default folder (`C:\Program Files\GTK3-Runtime Win64\bin`) is found automatically; for another location, or another app that bundles `libcairo-2.dll`, set `CAIROCFFI_DLL_DIRECTORIES` to that folder
+- For SVG support only: an Edge, Chrome, or Chromium browser
+  - Standard installation locations on Windows, macOS, and Linux are detected automatically
+  - For a custom browser location, set `MCP_IMAGE_BROWSER_PATH` to the browser executable
+  - The browser runs headlessly with an isolated temporary profile and is stopped after each render
 
 ## Installation
 ```bash
@@ -77,7 +78,7 @@ Inside the container, local paths refer to the mounted folder, e.g. `/images/pho
 The tool can read any file the server process can read and fetch any URL it can reach, including hosts on your local network. Running it in Docker with read-only mounts limits it to the folders you choose.
 
 ## Client Configuration
-Replace `/path/to/mcp-images` with where you cloned the repository. Drop `"--extra", "svg"` if you did not install Cairo.
+Replace `/path/to/mcp-images` with where you cloned the repository. Drop `"--extra", "svg"` if you do not have a Chromium browser installed.
 
 #### Claude Code
 This repository ships a `.mcp.json`, so Claude Code sessions opened in it pick the server up automatically. To add it to another project:
@@ -118,10 +119,22 @@ Add to your user or workspace `mcp.json`:
 
 Parameters:
 - `image_sources` (required): list of URLs or file paths. For one image, pass a one-element list.
+- `svg_dpi` (optional): SVG rendering DPI, clamped to 50-1200; automatic sizing is used when omitted.
+- `emoji_font_path` (optional): emoji font file injected into SVGs.
+- `crop_box` (optional): `[x, y, width, height]` in full-display pixel coordinates; out-of-bounds areas are clamped, and cropping happens before compression.
 
 Returns one entry per source, in the same order: the image, or a text message explaining why that source failed (for example `Error processing /tmp/a.png: file not found: /tmp/a.png`).
 
 Limits per call: 20 sources, 50 MB per file or download, 30 seconds per download, and 40 megapixels per decoded image (large JPEGs are decoded at a reduced scale, so camera photos are fine). SVGs are rendered in a separate process and must declare at most 40 megapixels, be at most 10 MB (after decompressing gzip), and render within 10 seconds; they can only embed PNG, JPEG, GIF, WebP or BMP images as `data:` URLs. On Linux the renderer is also limited to 1.5 GB of memory, and on Linux and macOS to 15 seconds of CPU time even if the server exits mid-render. Windows has neither limit: there the 10-second timeout only applies while the server is running, so a renderer can outlive a server that is killed mid-render.
+
+**pdf_to_images**: render pages from a local PDF to images.
+
+- `pdf_path` (required): local PDF path or `file://` URI.
+- `pages` (optional): one-based page numbers; when omitted, only the total page count is returned and no pages are rendered.
+- `dpi` (optional): rendering resolution, defaulting to 150 and clamped to 50-1200.
+- `crop_box` (optional): `[x, y, width, height]` in pixel coordinates of the full page rendered at the chosen `dpi`; out-of-bounds areas are clamped, and only the cropped region is rendered.
+- Results preserve the requested page order, a failure on one page does not affect the others, and each batch is limited to 20 pages sharing the image-size budget.
+- PyMuPDF is installed on first use when missing; it can also be installed in advance with the project's `pdf` extra.
 
 ### Usage Examples
 - "Fetch these images: [list of URLs or file paths]"
@@ -145,7 +158,7 @@ Optional environment variables:
 | `MCP_IMAGE_MAX_TOTAL_BYTES` | `700000` | Size budget shared by all images in one call, before base64 encoding |
 | `MCP_IMAGE_LOG_LEVEL` | `INFO` | Level of the logs written to stderr (`DEBUG` for details) |
 | `MCP_IMAGE_LOG_DIR` | unset | Folder for a detailed debug log file; no file is written when unset |
-| `CAIROCFFI_DLL_DIRECTORIES` | GTK3 runtime folder, if installed | Windows only, read by cairocffi: folders (separated by `;`) containing `libcairo-2.dll` |
+| `MCP_IMAGE_BROWSER_PATH` | Auto-detected Edge, Chrome, or Chromium | Optional path to the Chromium executable used for SVG rendering |
 
 ## Testing and Debugging
 Run the test suite:
