@@ -285,34 +285,101 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def _shutdown_browser(port: int) -> None:
-    """尽力通过 CDP 优雅关闭过期的共享浏览器（失败时静默忽略）。"""
+def _shutdown_browser(port: int, 进程号: int = 0) -> None:
+    """关闭过期的共享浏览器；CDP 关闭无效时强制结束进程树，避免它继续占用配置目录。"""
+    browser = None
     try:
-        version = _wait_for_json(f"http://127.0.0.1:{port}/json/version", 3)
+        version = _wait_for_json(f"http://127.0.0.1:{port}/json/version", 2)
         browser_url = version.get("webSocketDebuggerUrl", "")
-        if not browser_url:
-            return
-        browser = CDPClient(browser_url)
-        try:
-            browser.send("Browser.close", timeout_seconds=5)
-        except Exception:
-            pass
-        finally:
+        if browser_url:
+            browser = CDPClient(browser_url)
+            if 进程号 <= 0:
+                try:
+                    process_info = browser.send("SystemInfo.getProcessInfo", timeout_seconds=2)
+                    进程号 = next((int(item["id"]) for item in process_info.get("processInfo", []) if item.get("type") == "browser"), 0)
+                except Exception:
+                    pass
+            try:
+                browser.send("Browser.close", timeout_seconds=2)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    finally:
+        if browser is not None:
             browser.close()
+    if 进程号 <= 0:
+        return
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        if not _pid_alive(进程号):
+            return
+        time.sleep(0.1)
+    # 即使 CDP 已提前断开，只要登记的浏览器进程仍存活，就必须继续强制清理；否则新实例可能被旧实例接管。
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/PID", str(进程号), "/T", "/F"], capture_output=True, timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            import signal
+            os.kill(进程号, signal.SIGTERM)
     except Exception:
         pass
 
 
-def _command_signature(executable: str) -> str:
-    """浏览器启动命令的稳定指纹（与临时端口无关）。
+def _浏览器页面健康(port: int) -> bool:
+    """通过新建临时页面并执行 CDP 判断浏览器是否真正可用，而不只检查 HTTP 调试端点。"""
+    if not _endpoint_alive(port):
+        return False
+    browser = None
+    page = None
+    target_id = ""
+    try:
+        version = _wait_for_json(f"http://127.0.0.1:{port}/json/version", 2)
+        browser_url = version.get("webSocketDebuggerUrl", "")
+        if not browser_url:
+            return False
+        browser = CDPClient(browser_url)
+        target_id = browser.send("Target.createTarget", {"url": "about:blank"}, timeout_seconds=2)["targetId"]
+        page_url = ""
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not page_url:
+            targets = _wait_for_json(f"http://127.0.0.1:{port}/json/list", 1)
+            target = next((item for item in targets if item.get("id") == target_id), None)
+            page_url = target.get("webSocketDebuggerUrl", "") if target else ""
+            if not page_url:
+                time.sleep(0.1)
+        if not page_url:
+            return False
+        page = CDPClient(page_url)
+        page.send("Page.enable", timeout_seconds=2)
+        result = page.send("Runtime.evaluate", {"expression": "1", "returnByValue": True}, timeout_seconds=2)
+        return result.get("result", {}).get("value") == 1
+    except Exception:
+        return False
+    finally:
+        if page is not None:
+            page.close()
+        if browser is not None:
+            if target_id:
+                try:
+                    browser.send("Target.closeTarget", {"targetId": target_id}, timeout_seconds=1)
+                except Exception:
+                    pass
+            browser.close()
 
-    用于检测启动参数是否发生变化（例如新增了 --disable-features 项），从而在配置变更时重建共享浏览器池，而不是复用旧的实例。
+
+def _command_signature(executable: str) -> str:
+    """浏览器启动命令及可执行文件版本的稳定指纹（与临时端口无关）。
+
+    启动参数变化或浏览器升级后，旧实例不应继续复用；文件时间和大小也纳入签名，避免长期存活的旧版本进程拖住渲染。
     """
     import hashlib
 
     sample = browser_command(executable, 0, "")
     argv = [token for token in sample if not token.startswith("--remote-debugging-port=")]
-    return hashlib.sha256("\x00".join(argv).encode("utf-8")).hexdigest()[:16]
+    文件状态 = os.stat(executable)
+    签名材料 = "\x00".join(argv) + f"\x00{文件状态.st_mtime_ns}\x00{文件状态.st_size}"
+    return hashlib.sha256(签名材料.encode("utf-8")).hexdigest()[:16]
 
 
 def _scan_live_debug_ports() -> list[int]:
@@ -352,27 +419,29 @@ def ensure_shared_browser(browser_path: str | None) -> int:
     with _RegistryLock():
         registry = _read_registry()
         port = int(registry.get("port", 0) or 0)
-        if port and registry.get("signature") == signature and _endpoint_alive(port):
+        if port and registry.get("signature") == signature and _浏览器页面健康(port):
             return port
-        # 启动命令已变化（或旧池不存在）：关闭并丢弃过期的旧池。
+        # 即使调试端点仍能响应，页面失效或浏览器版本变化也必须自动重建，不能复用旧标签页。
         if port:
-            _shutdown_browser(port)
+            _shutdown_browser(port, int(registry.get("browser_pid", 0) or 0))
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         os.makedirs(profile_directory, exist_ok=True)
-        subprocess.Popen(browser_command(executable, port, profile_directory), **browser_popen_options())
+        进程 = subprocess.Popen(browser_command(executable, port, profile_directory), **browser_popen_options())
         try:
             _wait_for_json(f"http://127.0.0.1:{port}/json/version", 20)
+            if not _浏览器页面健康(port):
+                raise RenderError("the shared Chromium browser did not create a usable page")
         except RenderError:
-            # Edge may delegate the launch to an existing instance, so the new port never listens. Reuse a leftover shared instance with a matching launch signature instead of failing.
+            # Edge 的单实例机制可能把新启动转交给既有进程；只收养通过相同页面健康检查的实例，避免再次落入失效池。
             for candidate in _scan_live_debug_ports():
-                if candidate != port:
-                    registry = {"port": candidate, "signature": signature, "tabs": registry.get("tabs", {})}
+                if candidate != port and _浏览器页面健康(candidate):
+                    registry = {"port": candidate, "signature": signature, "browser_pid": 0, "tabs": {}}
                     _write_registry(registry)
                     return candidate
             raise
-        registry = {"port": port, "signature": signature, "tabs": {}}
+        registry = {"port": port, "signature": signature, "browser_pid": 进程.pid, "tabs": {}}
         _write_registry(registry)
         return port
 
